@@ -93,7 +93,7 @@ beforeAll(async () => {
     // Baseline off here: an all-services check would hit real cluster DNS; it is unit-tested in loop.test.ts.
     limits: { maxToolCalls: 8, maxSeconds: 30, maxTokens: 100000, toolTimeoutMs: 5000, baselineHealth: false },
     serviceNames: ["search-api", "nexarank-api"],
-    auth: { mode: "jwt", requiredRole: "SUPER_ADMIN", jwtSecret: SECRET },
+    auth: { mode: "jwt", requiredRole: "SUPER_ADMIN", jwtSecret: SECRET, sessionSecret: "integration-session-secret-0123456789abcdef" },
   }));
   agentUrl = `http://127.0.0.1:${await listen(agent)}`;
 });

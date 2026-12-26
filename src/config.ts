@@ -49,6 +49,9 @@ export const config = {
   authMode: str("AUTH_MODE", "jwt"),
   authRequiredRole: str("AUTH_REQUIRED_ROLE", "SUPER_ADMIN"),
   jwtSecret: process.env["JWT_SECRET"] ?? "",
+  sessionSecret: process.env["OPS_SESSION_SECRET"] ?? "",
+  sessionHours: int("OPS_SESSION_HOURS", 8, 1, 24),
+  cookieSecure: str("OPS_COOKIE_SECURE", "false") === "true",
 } as const;
 
 export type Config = typeof config;

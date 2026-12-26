@@ -12,7 +12,10 @@ const app = createAgentApp({
   connectTools: () => connectMcp(config.mcpUrl),
   limits: { maxToolCalls: config.maxToolCalls, maxSeconds: config.maxSeconds, maxTokens: config.maxTokens, toolTimeoutMs: config.toolTimeoutMs, baselineHealth: config.baselineHealth },
   serviceNames: SERVICE_NAMES,
-  auth: { mode: config.authMode, requiredRole: config.authRequiredRole, jwtSecret: config.jwtSecret },
+  auth: {
+    mode: config.authMode, requiredRole: config.authRequiredRole, jwtSecret: config.jwtSecret,
+    sessionSecret: config.sessionSecret, sessionHours: config.sessionHours, cookieSecure: config.cookieSecure,
+  },
 });
 
 const server = app.listen(config.agentPort, () => {

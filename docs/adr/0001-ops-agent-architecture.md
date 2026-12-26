@@ -37,12 +37,21 @@ this change:
    - Claims citing non-existent evidence are dropped; "healthy" is overridden to "unknown" when a
      check failed or the run stopped early; "Not checked" and "Blast radius" are filled by code.
    - Tools separate `no_data` from `error`; a failed check is never healthy.
-5. **Access: both** (stopgap + real):
-   - nginx basic auth on `/ops`, `/mcp`, `/ops-agent`, `/prometheus-mcp` (Secret created
-     imperatively, never committed);
-   - app-level check in the agent: a NexaRank HS256 access token with role `SUPER_ADMIN`,
-     verified locally with the shared JWT secret (sent as `X-Ops-Token`, because the
-     `Authorization` header carries the ingress credentials).
+5. **Access: one login with an agent-owned session** (revised 2026-12-26; replaced the first
+   version, which was nginx basic auth plus pasting a 15-minute NexaRank token).
+   - `/ops` shows a login form. The console logs in to NexaRank directly (the password never
+     reaches the agent), revokes NexaRank's 7-day refresh session it doesn't need, and hands the
+     agent the access token once.
+   - The agent checks the token carries `SUPER_ADMIN` and sets its own cookie `ops_session`
+     (HS256 with a separate secret, 8 hours, HttpOnly, SameSite=Strict). After that nothing
+     depends on nexarank-api, so the console keeps working during a NexaRank outage — the ops
+     tool must not depend on the system it diagnoses.
+   - nginx `auth-url` asks the agent's `/auth/check` before `/mcp` and `/prometheus-mcp`; the agent
+     checks the cookie itself on `/agent/ask` (plus a same-origin check on cookie POSTs). A
+     NexaRank token in `X-Ops-Token` still works for scripts.
+   - Trade-offs: a demoted user keeps an existing session until it expires; new logins need
+     NexaRank up; no TLS yet, so the cookie is not `Secure` (browsers treat `http://localhost` as
+     secure anyway).
 6. **Tracing (Phase 2):** Tempo (AGPL-3.0) accepted — self-hosted and unmodified. OTel Java agent
    and Collector are Apache-2.0.
 7. **Repo visibility:** prometheus-mcp and observability-console stay public. No secrets in Git;
@@ -54,5 +63,5 @@ this change:
 - With `qwen3:1.7b` the agent picks sensible first tools but stops early (usually one
   `check_health` call) even when told to check metrics and logs. Measured honestly, not hidden:
   "Not checked" lists what was never looked at. Proper evaluation is Phase 4.
-- No `SUPER_ADMIN` user exists yet; until one does, the agent API refuses every caller in
-  `AUTH_MODE=jwt`.
+- The ops login depends on NexaRank users and its JWT secret. Decoupling (customer identity
+  provider via OIDC, NexaRank on RS256/JWKS) is proposed as a later story.

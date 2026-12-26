@@ -2,7 +2,7 @@
 
 import express, { type Express } from "express";
 import { z } from "zod";
-import { authMiddleware, type AuthOptions } from "./auth.js";
+import { authMiddleware, identify, issueSession, sameOrigin, sessionCookie, validateAuthOptions, verifyToken, type AuthOptions } from "./auth.js";
 import type { LlmClient } from "./llm.js";
 import { formatReport, runAgent, type Limits, type ToolPort } from "./loop.js";
 
@@ -10,6 +10,7 @@ import { formatReport, runAgent, type Limits, type ToolPort } from "./loop.js";
 // pod: a small local model cannot serve parallel investigations anyway.
 
 const AskBody = z.object({ question: z.string().trim().min(3).max(500) });
+const SessionBody = z.object({ token: z.string().min(20).max(8192) });
 
 export interface AgentDeps {
   llm: LlmClient;
@@ -27,6 +28,56 @@ export function createAgentApp(deps: AgentDeps): Express {
   app.get("/health", (_req, res) => { res.json({ status: "ok" }); });
   app.get("/agent/info", (_req, res) => {
     res.json({ provider: deps.llm.provider, model: deps.llm.model, limits: deps.limits, auth: deps.auth.mode, readOnly: true });
+  });
+
+  validateAuthOptions(deps.auth);
+  const hasRole = (roles: string[]) => roles.includes(deps.auth.requiredRole) || roles.includes(`ROLE_${deps.auth.requiredRole}`);
+
+  // ── Session (one login) ────────────────────────────────────────────────────
+  // Exchange a NexaRank access token (from the console's NexaRank login) for an
+  // agent session cookie. The NexaRank password never reaches this service.
+  app.post("/auth/session", async (req, res) => {
+    if (!sameOrigin(req)) { res.status(403).json({ error: "cross-site request refused" }); return; }
+    if (deps.auth.mode === "off") { res.json({ user: "anonymous", expiresAt: null, auth: "off" }); return; }
+    const body = SessionBody.safeParse(req.body);
+    if (!body.success) { res.status(400).json({ error: "token required" }); return; }
+    let v: { sub: string; roles: string[] };
+    try { v = await verifyToken(body.data.token, deps.auth); } catch { res.status(401).json({ error: "invalid or expired NexaRank token" }); return; }
+    if (!hasRole(v.roles)) {
+      console.log(JSON.stringify({ event: "session_refused", user: v.sub, reason: "missing role" }));
+      res.status(403).json({ error: `this account does not have the ${deps.auth.requiredRole} role` });
+      return;
+    }
+    const { token, expiresAt } = await issueSession(v.sub, v.roles, deps.auth);
+    res.setHeader("Set-Cookie", sessionCookie(token, deps.auth, Math.floor((expiresAt.getTime() - Date.now()) / 1000)));
+    console.log(JSON.stringify({ event: "session_started", user: v.sub, expiresAt: expiresAt.toISOString() }));
+    res.json({ user: v.sub, expiresAt: expiresAt.toISOString() });
+  });
+
+  app.get("/auth/me", async (req, res) => {
+    try {
+      const id = await identify(req, deps.auth, false);
+      res.json({ user: id.sub, expiresAt: id.expiresAt ?? null, auth: deps.auth.mode });
+    } catch {
+      res.status(401).json({ error: "not logged in" });
+    }
+  });
+
+  // nginx auth-url target: 2xx lets the request through to the MCP server, 401 blocks it.
+  app.get("/auth/check", async (req, res) => {
+    try {
+      const id = await identify(req, deps.auth, false);
+      res.setHeader("X-Auth-User", id.sub);
+      res.status(204).end();
+    } catch {
+      res.status(401).end();
+    }
+  });
+
+  app.post("/auth/logout", (req, res) => {
+    if (!sameOrigin(req)) { res.status(403).json({ error: "cross-site request refused" }); return; }
+    res.setHeader("Set-Cookie", sessionCookie("", deps.auth, 0));
+    res.status(204).end();
   });
 
   app.post("/agent/ask", authMiddleware(deps.auth), async (req, res) => {
