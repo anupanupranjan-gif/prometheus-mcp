@@ -90,7 +90,8 @@ beforeAll(async () => {
   const { connectMcp } = await import("../src/agent/mcpTools.js");
   agent = createServer(createAgentApp({
     llm, connectTools: () => connectMcp(`http://127.0.0.1:${mcpPort}/mcp`),
-    limits: { maxToolCalls: 8, maxSeconds: 30, maxTokens: 100000, toolTimeoutMs: 5000 },
+    // Baseline off here: an all-services check would hit real cluster DNS; it is unit-tested in loop.test.ts.
+    limits: { maxToolCalls: 8, maxSeconds: 30, maxTokens: 100000, toolTimeoutMs: 5000, baselineHealth: false },
     serviceNames: ["search-api", "nexarank-api"],
     auth: { mode: "jwt", requiredRole: "SUPER_ADMIN", jwtSecret: SECRET },
   }));

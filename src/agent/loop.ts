@@ -15,7 +15,7 @@ export interface ToolPort {
   call(name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<{ text: string; isError: boolean }>;
 }
 
-export interface Limits { maxToolCalls: number; maxSeconds: number; maxTokens: number; toolTimeoutMs: number }
+export interface Limits { maxToolCalls: number; maxSeconds: number; maxTokens: number; toolTimeoutMs: number; baselineHealth?: boolean }
 
 export type StepKind = "tool_call" | "tool_rejected" | "model_text" | "limit" | "error";
 export interface Step {
@@ -28,11 +28,12 @@ export interface Step {
   evidenceId?: string;
   status?: string;      // tool envelope status: ok | no_data | partial | error
   resultChars?: number; // size of the (redacted) tool result
+  by?: "code" | "model"; // who decided to make this call
   summary?: string;     // short human-readable line for the UI
   detail?: string;
 }
 
-export interface EvidenceItem { id: string; tool: string; args: Record<string, unknown>; status: string; result: unknown }
+export interface EvidenceItem { id: string; tool: string; args: Record<string, unknown>; status: string; result: unknown; by: "code" | "model" }
 
 export interface Report {
   status: "healthy" | "degraded" | "down" | "unknown";
@@ -124,6 +125,39 @@ export async function runAgent(question: string, deps: { llm: LlmClient; tools: 
     { role: "user", content: redactText(question) },
   ];
 
+  /** Run one validated tool call, record it as evidence + a step, and return the message for the model. */
+  const execute = async (call: ToolCall, by: "code" | "model"): Promise<ChatMessage> => {
+    const id = `E${evidence.length + 1}`;
+    const t1 = Date.now();
+    let text: string;
+    try {
+      const timeout = AbortSignal.any([deadline, AbortSignal.timeout(limits.toolTimeoutMs)]);
+      text = (await tools.call(call.name, call.arguments, timeout)).text;
+    } catch (e) {
+      text = JSON.stringify({ tool: call.name, status: "error", errors: [e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError") ? "tool timed out" : `tool call failed: ${e instanceof Error ? e.message.slice(0, 200) : String(e)}`] });
+    }
+    const { status, parsed } = parseEnvelope(text);
+    const safe = redactDeep(parsed);
+    evidence.push({ id, tool: call.name, args: call.arguments, status, result: safe, by });
+    seen.set(argsKey(call.name, call.arguments), id);
+    if (status === "error" || status === "partial") failedTools.push(`${id} ${call.name}(${JSON.stringify(call.arguments)}) — ${status === "error" ? "check failed" : "partly failed"}`);
+    step({
+      kind: "tool_call", ms: Date.now() - t1, tool: call.name, args: call.arguments, evidenceId: id, status, by,
+      resultChars: JSON.stringify(safe).length, summary: `${id} ${call.name} → ${status}${by === "code" ? " (run by code)" : ""}`,
+    });
+    // Tool output goes back as data in a tool message, tagged with its evidence id.
+    return { role: "tool", toolCallId: call.id, name: call.name, content: truncate(JSON.stringify({ evidence_id: id, untrusted_tool_output: safe }), MAX_TOOL_RESULT_CHARS) };
+  };
+
+  // Baseline: code (not the model) checks every service first, so anything
+  // down is always in front of the model and in the evidence. Does not count
+  // toward the model's tool call limit.
+  if (limits.baselineHealth !== false && toolSpecs.some((t) => t.name === "check_health")) {
+    const baseline: ToolCall = { id: "baseline-health", name: "check_health", arguments: {} };
+    messages.push({ role: "assistant", content: "", toolCalls: [baseline] });
+    messages.push(await execute(baseline, "code"));
+  }
+
   loop: while (true) {
     if (deadline.aborted) { stoppedBy = "max_seconds"; break; }
     if (tokens.prompt + tokens.completion >= limits.maxTokens) { stoppedBy = "max_tokens"; break; }
@@ -167,26 +201,7 @@ export async function runAgent(question: string, deps: { llm: LlmClient; tools: 
         continue;
       }
       toolCalls++;
-      const id = `E${evidence.length + 1}`;
-      const t1 = Date.now();
-      let text: string;
-      try {
-        const timeout = AbortSignal.any([deadline, AbortSignal.timeout(limits.toolTimeoutMs)]);
-        text = (await tools.call(call.name, call.arguments, timeout)).text;
-      } catch (e) {
-        text = JSON.stringify({ tool: call.name, status: "error", errors: [e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError") ? "tool timed out" : `tool call failed: ${e instanceof Error ? e.message.slice(0, 200) : String(e)}`] });
-      }
-      const { status, parsed } = parseEnvelope(text);
-      const safe = redactDeep(parsed);
-      evidence.push({ id, tool: call.name, args: call.arguments, status, result: safe });
-      seen.set(key, id);
-      if (status === "error" || status === "partial") failedTools.push(`${id} ${call.name}(${JSON.stringify(call.arguments)}) — ${status === "error" ? "check failed" : "partly failed"}`);
-      step({ kind: "tool_call", ms: Date.now() - t1, tool: call.name, args: call.arguments, evidenceId: id, status, resultChars: JSON.stringify(safe).length, summary: `${id} ${call.name} → ${status}` });
-      // Tool output goes back as data in a tool message, tagged with its evidence id.
-      messages.push({
-        role: "tool", toolCallId: call.id, name: call.name,
-        content: truncate(JSON.stringify({ evidence_id: id, untrusted_tool_output: safe }), MAX_TOOL_RESULT_CHARS),
-      });
+      messages.push(await execute(call, "model"));
       if (deadline.aborted) { stoppedBy = "max_seconds"; break loop; }
     }
     if (stoppedBy === "max_tool_calls") { step({ kind: "limit", summary: `stopped: tool call limit (${limits.maxToolCalls}) reached` }); break; }
@@ -194,7 +209,7 @@ export async function runAgent(question: string, deps: { llm: LlmClient; tools: 
   if (stoppedBy === "max_seconds") step({ kind: "limit", summary: `stopped: time limit (${limits.maxSeconds}s) reached` });
   if (stoppedBy === "max_tokens") step({ kind: "limit", summary: `stopped: token limit (${limits.maxTokens}) reached` });
 
-  const report = await finalize(llm, messages, evidence, [...failedTools, ...unconsulted(question, deps.serviceNames, evidence)], stoppedBy, tokens, (t) => { tokens = t; });
+  const report = await finalize(llm, messages, evidence, failedTools, stoppedBy, tokens, (t) => { tokens = t; }, question, deps.serviceNames);
   return {
     question, report, steps, evidence, stoppedBy, model: llm.model, provider: llm.provider,
     ms: Date.now() - started, tokens,
@@ -214,6 +229,37 @@ export function unconsulted(question: string, serviceNames: string[], evidence: 
   return out;
 }
 
+export interface HealthFinding { service: string; status: "healthy" | "degraded" | "down" | "unknown"; reasons: string[]; evidenceId: string }
+
+/** Service health facts from successful check_health evidence (all-services or single-service form). */
+export function healthFindings(evidence: EvidenceItem[]): { findings: HealthFinding[]; coversAll: boolean; covered: Set<string> } {
+  const findings: HealthFinding[] = [];
+  const covered = new Set<string>();
+  let coversAll = false;
+  for (const e of evidence) {
+    if (e.tool !== "check_health" || (e.status !== "ok" && e.status !== "partial")) continue;
+    const data = (e.result as { data?: Record<string, unknown> } | undefined)?.data;
+    if (!data) continue;
+    if (typeof data["service"] === "string" && typeof data["status"] === "string") {
+      const s = data["service"];
+      covered.add(s);
+      findings.push({ service: s, status: data["status"] as HealthFinding["status"], reasons: (data["reasons"] as string[] | undefined) ?? [], evidenceId: e.id });
+      continue;
+    }
+    if (e.args["service"] === undefined && e.status === "ok") coversAll = true;
+    for (const st of ["healthy", "degraded", "down", "unknown"] as const) {
+      for (const item of (data[st] as unknown[] | undefined) ?? []) {
+        const service = typeof item === "string" ? item : (item as { service?: string }).service;
+        if (!service) continue;
+        covered.add(service);
+        const reasons = typeof item === "string" ? [] : ((item as { reasons?: string[]; errors?: string[] }).reasons ?? (item as { errors?: string[] }).errors ?? []);
+        findings.push({ service, status: st, reasons, evidenceId: e.id });
+      }
+    }
+  }
+  return { findings, coversAll, covered };
+}
+
 interface RawReport {
   status?: unknown; what_broke?: unknown; likely_cause?: unknown; confidence?: unknown;
   evidence?: Array<{ claim?: unknown; evidence_ids?: unknown }>; next_step?: unknown;
@@ -223,9 +269,11 @@ async function finalize(
   llm: LlmClient, messages: ChatMessage[], evidence: EvidenceItem[], failedTools: string[],
   stoppedBy: RunResult["stoppedBy"], tokens: { prompt: number; completion: number },
   setTokens: (t: { prompt: number; completion: number }) => void,
+  question = "", serviceNames: string[] = [],
 ): Promise<Report> {
   const warnings: string[] = [];
-  const notChecked = [...failedTools];
+  // Failed checks block "healthy"; evidence that was simply never gathered is reported, not blocking.
+  const notChecked = [...failedTools, ...unconsulted(question, serviceNames, evidence)];
   if (stoppedBy !== "answer") notChecked.push(`investigation stopped early: ${stoppedBy.replace(/_/g, " ")}`);
   if (evidence.length === 0) {
     return {
@@ -272,6 +320,37 @@ async function finalize(
     status = "unknown";
     warnings.push("investigation stopped early; status set to unknown");
   }
+
+  // Code-side guard 2: health evidence must agree with the status, and cover the question.
+  const { findings, coversAll, covered } = healthFindings(evidence);
+  const broken = findings.filter((f) => f.status === "down" || f.status === "degraded");
+  const uniqueBroken = [...new Map(broken.map((f) => [f.service, f])).values()];
+  const brokenText = uniqueBroken.map((f) => `${f.service} ${f.status}${f.reasons.length ? ` (${f.reasons.join("; ")})` : ""} [${f.evidenceId}]`).join(", ");
+  let whatBrokeOverride: string | undefined;
+  if (uniqueBroken.length && (status === "healthy" || status === "unknown")) {
+    warnings.push(`model said ${status} but health checks show ${uniqueBroken.map((f) => `${f.service} ${f.status}`).join(", ")}; status set to degraded`);
+    status = "degraded";
+  }
+  if (uniqueBroken.length) {
+    // Facts straight from the tool results, so the report never says "nothing broken" over them.
+    for (const f of uniqueBroken) {
+      if (!claims.some((c) => c.evidenceIds.includes(f.evidenceId) && c.claim.toLowerCase().includes(f.service))) {
+        claims.unshift({ claim: `${f.service} is ${f.status}${f.reasons.length ? `: ${f.reasons.join("; ")}` : ""} (from health check)`, evidenceIds: [f.evidenceId] });
+      }
+    }
+    const said = typeof raw.what_broke === "string" ? raw.what_broke.toLowerCase() : "";
+    if (!uniqueBroken.some((f) => said.includes(f.service))) whatBrokeOverride = `Health checks report: ${brokenText}`;
+  }
+  if (status === "healthy") {
+    const q = question.toLowerCase();
+    const named = serviceNames.filter((s) => q.includes(s));
+    const coversQuestion = coversAll || (named.length > 0 && named.every((s) => covered.has(s)));
+    if (!coversQuestion) {
+      status = "unknown";
+      warnings.push("model said healthy but the health checks did not cover the question; status set to unknown");
+      notChecked.push(named.length ? `health of ${named.filter((s) => !covered.has(s)).join(", ")}` : "health of all services (only some were checked)");
+    }
+  }
   const confidences = ["high", "medium", "low"] as const;
   let confidence: Report["confidence"] = confidences.includes(raw.confidence as Report["confidence"]) ? (raw.confidence as Report["confidence"]) : "low";
   if (claims.length === 0 && confidence !== "low") { confidence = "low"; warnings.push("no supported claims; confidence set to low"); }
@@ -279,7 +358,7 @@ async function finalize(
   const str = (v: unknown, fallback: string) => (typeof v === "string" && v.trim() ? redactText(v.trim()) : fallback);
   return {
     status,
-    whatBroke: str(raw.what_broke, "not determined"),
+    whatBroke: whatBrokeOverride ?? str(raw.what_broke, "not determined"),
     blastRadius: BLAST_RADIUS_UNAVAILABLE,
     likelyCause: str(raw.likely_cause, "unknown"),
     confidence,

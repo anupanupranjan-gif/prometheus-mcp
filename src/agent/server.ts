@@ -41,6 +41,9 @@ export function createAgentApp(deps: AgentDeps): Express {
       console.log(JSON.stringify({
         event: "investigation", user: res.locals["user"], stoppedBy: result.stoppedBy, status: result.report.status,
         toolCalls: result.evidence.length, ms: result.ms, tokens: result.tokens,
+        whatBroke: result.report.whatBroke.slice(0, 200),
+        steps: result.steps.map((st) => ({ n: st.n, kind: st.kind, tool: st.tool, args: st.args, status: st.status, by: st.by, ms: st.ms, ev: st.evidenceId })),
+        warnings: result.report.warnings,
       }));
       res.json({ ...result, text: formatReport(result.report) });
     } catch (e) {

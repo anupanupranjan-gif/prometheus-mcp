@@ -41,6 +41,7 @@ export const config = {
   maxSeconds: int("AGENT_MAX_SECONDS", 60, 10, 600),
   maxTokens: int("AGENT_MAX_TOKENS", 24000, 1000, 500000),
   toolTimeoutMs: int("AGENT_TOOL_TIMEOUT_MS", 10000, 1000, 60000),
+  baselineHealth: str("AGENT_BASELINE_HEALTH", "true") !== "false",
 
   // ── Agent auth ──────────────────────────────────────────────────────────
   // "jwt": require a NexaRank access token carrying AUTH_REQUIRED_ROLE.

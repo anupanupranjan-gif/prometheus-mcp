@@ -10,7 +10,7 @@ const llm = createLlmClient(config);
 const app = createAgentApp({
   llm,
   connectTools: () => connectMcp(config.mcpUrl),
-  limits: { maxToolCalls: config.maxToolCalls, maxSeconds: config.maxSeconds, maxTokens: config.maxTokens, toolTimeoutMs: config.toolTimeoutMs },
+  limits: { maxToolCalls: config.maxToolCalls, maxSeconds: config.maxSeconds, maxTokens: config.maxTokens, toolTimeoutMs: config.toolTimeoutMs, baselineHealth: config.baselineHealth },
   serviceNames: SERVICE_NAMES,
   auth: { mode: config.authMode, requiredRole: config.authRequiredRole, jwtSecret: config.jwtSecret },
 });

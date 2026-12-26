@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Anup Ranjan. Licensed under Apache 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
 import { describe, expect, it } from "vitest";
 import type { ChatRequest, ChatResponse, LlmClient, ToolCall, ToolSpec } from "../src/agent/llm.js";
-import { runAgent, unconsulted, validateCall, type Limits, type ToolPort } from "../src/agent/loop.js";
+import { healthFindings, runAgent, unconsulted, validateCall, type Limits, type ToolPort } from "../src/agent/loop.js";
 
 // A scripted fake model: each chat() returns the next scripted turn. The final
 // (JSON report) call is recognised by `jsonSchema` being set.
@@ -40,7 +40,8 @@ function fakeTools(results: Record<string, string | (() => Promise<string>)>): T
   };
 }
 
-const LIMITS: Limits = { maxToolCalls: 8, maxSeconds: 30, maxTokens: 100000, toolTimeoutMs: 2000 };
+// Existing tests exercise the model-driven loop alone; the code-run baseline has its own tests below.
+const LIMITS: Limits = { maxToolCalls: 8, maxSeconds: 30, maxTokens: 100000, toolTimeoutMs: 2000, baselineHealth: false };
 const call = (name: string, args: Record<string, unknown>, id = Math.random().toString(36)): ToolCall => ({ id, name, arguments: args });
 const okHealth = JSON.stringify({ tool: "check_health", status: "ok", data: { service: "search-api", status: "healthy" } });
 
@@ -62,7 +63,7 @@ describe("agent loop", () => {
       evidence: [{ claim: "search-api pods ready", evidence_ids: ["E1"] }, { claim: "made up", evidence_ids: ["E9"] }],
       next_step: "none",
     });
-    const r = await runAgent("is search healthy?", { llm, tools: fakeTools({ check_health: okHealth }), limits: LIMITS, serviceNames: [] });
+    const r = await runAgent("is search-api healthy?", { llm, tools: fakeTools({ check_health: okHealth }), limits: LIMITS, serviceNames: ["search-api"] });
     expect(r.stoppedBy).toBe("answer");
     expect(r.evidence.map((e) => e.id)).toEqual(["E1"]);
     expect(r.report.status).toBe("healthy");
@@ -173,5 +174,118 @@ describe("unconsulted", () => {
   it("does not confuse search-api with search-ui, and is empty when nothing is named", () => {
     expect(unconsulted("is search-ui up?", ["search-api", "search-ui"], [ev("check_health", {})])).toEqual(["search-ui: metrics, logs not looked at"]);
     expect(unconsulted("is search healthy?", ["search-api", "search-ui"], [])).toEqual([]);
+  });
+});
+
+// ── Drill 1 regression: nexarank-api down, model checks only search-api and says "healthy" ──
+const allHealth = (down: string[]) => JSON.stringify({
+  tool: "check_health", status: "ok",
+  data: {
+    healthy: ["search-api", "redis"].filter((s) => !down.includes(s)),
+    degraded: [],
+    down: down.map((s) => ({ service: s, reasons: ["no pods found (scaled to zero or not running)"] })),
+    unknown: [],
+  },
+});
+const oneHealth = (service: string, status: string) => JSON.stringify({ tool: "check_health", status: "ok", data: { service, status, reasons: [] } });
+
+function healthTools(down: string[]) {
+  const called: string[] = [];
+  const port: ToolPort & { called: string[] } = {
+    called,
+    list: async () => SPECS,
+    call: async (name, args) => {
+      called.push(`${name}:${JSON.stringify(args)}`);
+      if (name === "check_health" && args["service"] === undefined) return { text: allHealth(down), isError: false };
+      if (name === "check_health") return { text: oneHealth(String(args["service"]), down.includes(String(args["service"])) ? "down" : "healthy"), isError: false };
+      return { text: JSON.stringify({ tool: name, status: "no_data", data: {} }), isError: false };
+    },
+  };
+  return port;
+}
+const lazyHealthy = { status: "healthy", what_broke: "nothing found broken", likely_cause: "none", confidence: "high", evidence: [{ claim: "search-api is healthy", evidence_ids: ["E2"] }], next_step: "none" };
+
+describe("baseline health check (drill 1 regression)", () => {
+  it("code checks all services first as E1, outside the model's call limit", async () => {
+    const tools = healthTools(["nexarank-api"]);
+    const llm = new FakeLlm([[call("check_health", { service: "search-api" })], "fine"], lazyHealthy);
+    const r = await runAgent("Search looks wrong. What is broken?", { llm, tools, limits: { ...LIMITS, baselineHealth: true, maxToolCalls: 1 }, serviceNames: ["search-api", "nexarank-api"] });
+    expect(tools.called[0]).toBe("check_health:{}");
+    expect(r.evidence[0]).toMatchObject({ id: "E1", tool: "check_health", by: "code" });
+    expect(r.evidence[1]).toMatchObject({ id: "E2", by: "model" });
+    expect(r.stoppedBy).toBe("answer"); // the model's single allowed call was not used up by the baseline
+    // The model saw E1 before its first turn.
+    expect(llm.calls[0]!.messages.some((m) => m.role === "tool" && m.content.includes("nexarank-api"))).toBe(true);
+  });
+
+  it("overrides 'healthy' when a health check shows a service down, and says what broke", async () => {
+    const r = await runAgent("Search looks wrong. What is broken?", {
+      llm: new FakeLlm([[call("check_health", { service: "search-api" })], "fine"], lazyHealthy),
+      tools: healthTools(["nexarank-api"]), limits: { ...LIMITS, baselineHealth: true }, serviceNames: ["search-api", "nexarank-api"],
+    });
+    expect(r.report.status).toBe("degraded");
+    expect(r.report.whatBroke).toMatch(/nexarank-api down.*no pods found.*\[E1\]/);
+    expect(r.report.evidence[0]).toEqual({ claim: expect.stringMatching(/^nexarank-api is down/), evidenceIds: ["E1"] });
+    expect(r.report.warnings.join(" ")).toMatch(/model said healthy but health checks show nexarank-api down/);
+  });
+
+  it("keeps the model's own explanation when it already named the broken service", async () => {
+    const good = { status: "degraded", what_broke: "nexarank-api has no pods", likely_cause: "scaled to zero", confidence: "high", evidence: [{ claim: "nexarank-api has no pods", evidence_ids: ["E1"] }], next_step: "check the Deployment" };
+    const r = await runAgent("Search looks wrong. What is broken?", {
+      llm: new FakeLlm(["nexarank-api is down"], good), tools: healthTools(["nexarank-api"]), limits: { ...LIMITS, baselineHealth: true }, serviceNames: ["search-api", "nexarank-api"],
+    });
+    expect(r.report).toMatchObject({ status: "degraded", whatBroke: "nexarank-api has no pods", warnings: [] });
+    expect(r.report.evidence).toHaveLength(1);
+  });
+
+  it("allows 'healthy' when the all-services check is clean", async () => {
+    const r = await runAgent("is search healthy?", {
+      llm: new FakeLlm(["all good"], { ...lazyHealthy, evidence: [{ claim: "all services healthy", evidence_ids: ["E1"] }] }),
+      tools: healthTools([]), limits: { ...LIMITS, baselineHealth: true }, serviceNames: ["search-api", "nexarank-api"],
+    });
+    expect(r.report.status).toBe("healthy");
+  });
+});
+
+describe("coverage guard without the baseline", () => {
+  it("turns 'healthy' into unknown when only one service was checked for a general question", async () => {
+    const r = await runAgent("Search looks wrong. What is broken?", {
+      llm: new FakeLlm([[call("check_health", { service: "search-api" })], "fine"], { ...lazyHealthy, evidence: [{ claim: "ok", evidence_ids: ["E1"] }] }),
+      tools: healthTools([]), limits: LIMITS, serviceNames: ["search-api", "nexarank-api"],
+    });
+    expect(r.report.status).toBe("unknown");
+    expect(r.report.notChecked.join(" ")).toMatch(/health of all services/);
+  });
+  it("accepts 'healthy' for a question about one named service that was checked", async () => {
+    const r = await runAgent("is search-api healthy?", {
+      llm: new FakeLlm([[call("check_health", { service: "search-api" })], "fine"], { ...lazyHealthy, evidence: [{ claim: "ok", evidence_ids: ["E1"] }] }),
+      tools: healthTools([]), limits: LIMITS, serviceNames: ["search-api", "nexarank-api"],
+    });
+    expect(r.report.status).toBe("healthy");
+  });
+});
+
+describe("healthFindings", () => {
+  it("reads both result shapes and ignores failed checks", () => {
+    const ev = [
+      { id: "E1", tool: "check_health", args: {}, status: "ok", by: "code" as const, result: JSON.parse(allHealth(["kafka"])) },
+      { id: "E2", tool: "check_health", args: { service: "redis" }, status: "ok", by: "model" as const, result: JSON.parse(oneHealth("redis", "degraded")) },
+      { id: "E3", tool: "check_health", args: { service: "kong" }, status: "error", by: "model" as const, result: { status: "error" } },
+    ];
+    const h = healthFindings(ev);
+    expect(h.coversAll).toBe(true);
+    expect(h.findings.filter((f) => f.status !== "healthy").map((f) => `${f.service}:${f.status}:${f.evidenceId}`)).toEqual(["kafka:down:E1", "redis:degraded:E2"]);
+    expect(h.covered.has("kong")).toBe(false);
+  });
+});
+
+describe("not-looked-at notes", () => {
+  it("are reported but do not block 'healthy' (regression: they were treated as failed checks)", async () => {
+    const r = await runAgent("is search-api healthy?", {
+      llm: new FakeLlm([[call("check_health", { service: "search-api" })], "fine"], { ...lazyHealthy, evidence: [{ claim: "ok", evidence_ids: ["E1"] }] }),
+      tools: healthTools([]), limits: LIMITS, serviceNames: ["search-api"],
+    });
+    expect(r.report.status).toBe("healthy");
+    expect(r.report.notChecked).toEqual(["search-api: metrics, logs not looked at"]);
   });
 });
