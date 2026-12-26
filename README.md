@@ -47,8 +47,9 @@ Next step:    a suggestion for a person
 Not checked:  checks that failed or were skipped
 ```
 
-The agent API (`POST /agent/ask`) requires a NexaRank access token carrying the
-`SUPER_ADMIN` role (`AUTH_MODE=jwt`), verified locally with the NexaRank JWT secret.
+Access: one sign-in on `/ops` with a NexaRank user that has `SUPER_ADMIN`; the agent then issues
+its own 8-hour session cookie, which also guards `/mcp` (nginx `auth-url`). Scripts can send a
+NexaRank token in `X-Ops-Token` instead.
 
 ## Develop
 
@@ -60,6 +61,9 @@ npm run build
 ```
 
 Settings: see `.env.example`. Deployment manifests live in `search-infra/k8s-configs/prometheus-mcp/`.
+
+Design: [data flow and diagrams](docs/architecture/ops-agent-dataflow.md) ·
+[ADR 0001](docs/adr/0001-ops-agent-architecture.md) · drills in `docs/drills/` · rebuild in `RECOVERY.md`.
 
 ## License
 
