@@ -107,6 +107,14 @@ const ask = (auth?: string) => fetch(`${agentUrl}/agent/ask`, {
 });
 
 describe("agent API auth", () => {
+  it("accepts the token in X-Ops-Token alongside an ingress Basic header", async () => {
+    const res = await fetch(`${agentUrl}/agent/ask`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Basic b3BzOng=", "x-ops-token": await token(["ADMIN"]) },
+      body: JSON.stringify({ question: "hi there" }),
+    });
+    expect(res.status).toBe(403); // token was read and verified; role check refused it
+  });
   it("rejects missing, forged and under-privileged tokens", async () => {
     expect((await ask()).status).toBe(401);
     expect((await ask(await token(["SUPER_ADMIN"], "wrong-secret-wrong-secret-wrong-secret!!"))).status).toBe(401);

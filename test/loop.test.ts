@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Anup Ranjan. Licensed under Apache 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
 import { describe, expect, it } from "vitest";
 import type { ChatRequest, ChatResponse, LlmClient, ToolCall, ToolSpec } from "../src/agent/llm.js";
-import { runAgent, validateCall, type Limits, type ToolPort } from "../src/agent/loop.js";
+import { runAgent, unconsulted, validateCall, type Limits, type ToolPort } from "../src/agent/loop.js";
 
 // A scripted fake model: each chat() returns the next scripted turn. The final
 // (JSON report) call is recognised by `jsonSchema` being set.
@@ -69,6 +69,10 @@ describe("agent loop", () => {
     expect(r.report.evidence).toEqual([{ claim: "search-api pods ready", evidenceIds: ["E1"] }]);
     expect(r.report.warnings.join(" ")).toMatch(/E9/);
     expect(r.report.blastRadius).toMatch(/not available yet/);
+    const s = r.steps.find((x) => x.kind === "tool_call")!;
+    expect(s).toMatchObject({ tool: "check_health", evidenceId: "E1", status: "ok" });
+    expect(s.resultChars).toBeGreaterThan(0);
+    expect(typeof s.ms).toBe("number");
   });
 
   it("stops at the tool call limit", async () => {
@@ -157,5 +161,17 @@ describe("agent loop", () => {
     expect(r.report.status).toBe("unknown");
     expect(r.report.warnings.join(" ")).toMatch(/valid report/);
     expect(r.evidence).toHaveLength(1);
+  });
+});
+
+describe("unconsulted", () => {
+  const ev = (tool: string, args: Record<string, unknown>) => ({ id: "E1", tool, args, status: "ok", result: {} });
+  it("lists evidence kinds never gathered for a service named in the question", () => {
+    expect(unconsulted("why are there errors in search-api?", ["search-api", "search-ui"], [ev("check_health", { service: "search-api" })]))
+      .toEqual(["search-api: metrics, logs not looked at"]);
+  });
+  it("does not confuse search-api with search-ui, and is empty when nothing is named", () => {
+    expect(unconsulted("is search-ui up?", ["search-api", "search-ui"], [ev("check_health", {})])).toEqual(["search-ui: metrics, logs not looked at"]);
+    expect(unconsulted("is search healthy?", ["search-api", "search-ui"], [])).toEqual([]);
   });
 });

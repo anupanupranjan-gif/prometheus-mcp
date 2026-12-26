@@ -23,11 +23,12 @@ export function authMiddleware(opts: AuthOptions) {
   if (opts.mode === "jwt" && !opts.jwtSecret) throw new Error("AUTH_MODE=jwt needs JWT_SECRET");
   return async (req: Request, res: Response, next: NextFunction) => {
     if (opts.mode === "off") { res.locals["user"] = "anonymous"; next(); return; }
-    const header = req.get("authorization") ?? "";
-    const m = /^Bearer\s+(\S+)$/i.exec(header);
-    if (!m?.[1]) { res.status(401).json({ error: "missing bearer token" }); return; }
+    // X-Ops-Token first: behind nginx basic auth the Authorization header
+    // already carries the ingress credentials.
+    const token = req.get("x-ops-token")?.trim() || /^Bearer\s+(\S+)$/i.exec(req.get("authorization") ?? "")?.[1];
+    if (!token) { res.status(401).json({ error: "missing token (X-Ops-Token header)" }); return; }
     try {
-      const { sub, roles } = await verifyToken(m[1], opts);
+      const { sub, roles } = await verifyToken(token, opts);
       if (!roles.includes(opts.requiredRole) && !roles.includes(`ROLE_${opts.requiredRole}`)) {
         res.status(403).json({ error: `requires role ${opts.requiredRole}` });
         return;

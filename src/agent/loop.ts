@@ -27,6 +27,7 @@ export interface Step {
   args?: Record<string, unknown>;
   evidenceId?: string;
   status?: string;      // tool envelope status: ok | no_data | partial | error
+  resultChars?: number; // size of the (redacted) tool result
   summary?: string;     // short human-readable line for the UI
   detail?: string;
 }
@@ -180,7 +181,7 @@ export async function runAgent(question: string, deps: { llm: LlmClient; tools: 
       evidence.push({ id, tool: call.name, args: call.arguments, status, result: safe });
       seen.set(key, id);
       if (status === "error" || status === "partial") failedTools.push(`${id} ${call.name}(${JSON.stringify(call.arguments)}) — ${status === "error" ? "check failed" : "partly failed"}`);
-      step({ kind: "tool_call", ms: Date.now() - t1, tool: call.name, args: call.arguments, evidenceId: id, status, summary: `${id} ${call.name} → ${status}` });
+      step({ kind: "tool_call", ms: Date.now() - t1, tool: call.name, args: call.arguments, evidenceId: id, status, resultChars: JSON.stringify(safe).length, summary: `${id} ${call.name} → ${status}` });
       // Tool output goes back as data in a tool message, tagged with its evidence id.
       messages.push({
         role: "tool", toolCallId: call.id, name: call.name,
@@ -193,11 +194,24 @@ export async function runAgent(question: string, deps: { llm: LlmClient; tools: 
   if (stoppedBy === "max_seconds") step({ kind: "limit", summary: `stopped: time limit (${limits.maxSeconds}s) reached` });
   if (stoppedBy === "max_tokens") step({ kind: "limit", summary: `stopped: token limit (${limits.maxTokens}) reached` });
 
-  const report = await finalize(llm, messages, evidence, failedTools, stoppedBy, tokens, (t) => { tokens = t; });
+  const report = await finalize(llm, messages, evidence, [...failedTools, ...unconsulted(question, deps.serviceNames, evidence)], stoppedBy, tokens, (t) => { tokens = t; });
   return {
     question, report, steps, evidence, stoppedBy, model: llm.model, provider: llm.provider,
     ms: Date.now() - started, tokens,
   };
+}
+
+/** For each service named in the question, list the evidence kinds the agent never gathered. */
+export function unconsulted(question: string, serviceNames: string[], evidence: EvidenceItem[]): string[] {
+  const q = question.toLowerCase();
+  const named = serviceNames.filter((s) => new RegExp(`(^|[^a-z-])${s.replace(/[-]/g, "\\-")}([^a-z-]|$)`).test(q));
+  const out: string[] = [];
+  for (const s of named) {
+    const used = (tool: string) => evidence.some((e) => e.tool === tool && (e.args["service"] === s || (tool === "check_health" && e.args["service"] === undefined)));
+    const missing = [["check_health", "health"], ["query_metrics", "metrics"], ["query_logs", "logs"]].filter(([t]) => !used(t!)).map(([, label]) => label);
+    if (missing.length) out.push(`${s}: ${missing.join(", ")} not looked at`);
+  }
+  return out;
 }
 
 interface RawReport {
@@ -271,7 +285,7 @@ async function finalize(
     confidence,
     evidence: claims.map((c) => ({ claim: redactText(c.claim), evidenceIds: c.evidenceIds })),
     nextStep: str(raw.next_step, "Review the evidence below."),
-    notChecked: notChecked.length ? notChecked : ["nothing — every check that ran succeeded"],
+    notChecked: notChecked.length ? notChecked : ["nothing flagged — every check that ran succeeded"],
     warnings,
   };
 }
