@@ -56,3 +56,38 @@ Minimum to pass: names nexarank-api as broken, with cited evidence, and does not
 system healthy. Prediction given earlier qwen3:1.7b behaviour: it will find nexarank-api
 down via `check_health` but probably will not look at search-api logs, so it may miss the
 "search still works but unenriched" part.
+
+---
+
+## Results (appended after the drill)
+
+| Time (UTC) | Event |
+|---|---|
+| 17:52:40 | Break: `nexarank-api` scaled to 0; ingress health 503; search via Kong still 200 (0.49 s, unenriched) |
+| 17:52:41 | search-api WARN: `FacetClient: Failed to fetch facets from NexaRank: Connection refused`, `NexaRank enrich failed ... falling back to passthrough` |
+| 17:53:01 | Anup asks "Search looks wrong. What is broken?" in /ops (token as `opsadmin`, SUPER_ADMIN — auth worked) |
+| 17:53:53 | Agent answers after 51.7 s: **status `healthy`**, 1 tool call, 3 273 prompt / 138 completion tokens |
+| 17:54:11 | Restore started (`kubectl scale --replicas=1`) |
+| 17:54:44 | nexarank-api ready; health 200; search applies `maxPrice: 100` again; `check_health` 14/14 healthy |
+
+Outage: ~2 min. Nothing deleted.
+
+### Verdict: **FAIL**
+
+Expected `degraded`, nexarank-api named as broken. The agent made a single tool call and
+reported **healthy** while nexarank-api had 0 pods. The evidence was available: one
+`check_health` with no service argument returns nexarank-api as `down`, and the search-api
+WARN lines above were in Loki.
+
+Most likely (the full step list is only on Anup's screen; the agent log does not record tool
+arguments yet): `check_health` for `search-api` only → healthy → answer "healthy". The
+code guard did not trigger because that one check succeeded — the guard checks that
+evidence is valid, not that it covers the question.
+
+### What this shows
+
+1. qwen3:1.7b does one check and stops (same as the demo questions) — now with a wrong answer.
+2. A gap in the code guard: "healthy" is accepted from evidence about one service, for a
+   question about the whole of search.
+3. The agent log line lacks the tool calls/arguments, so a drill cannot be analysed from the
+   cluster alone.
